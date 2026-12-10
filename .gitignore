@@ -1,0 +1,48 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Environment variables & secrets
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Robot Framework outputs & artifacts
+output.xml
+log.html
+report.html
+xunit.xml
+selenium-screenshot-*.png
+geckodriver.log
+chromedriver.log
+results/
+reports/
+pabot_results/
+.pabotsuitenames
+
+# RobotCode & Robocop caches
+.robotcode/
+.robocop_cache/
+
+# IDEs & Editors
+.idea/
+*.swp
+*.swo
+*~
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini

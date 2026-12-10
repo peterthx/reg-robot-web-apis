@@ -1,0 +1,85 @@
+pipeline {
+    agent any
+
+    options {
+        timestamps()
+        timeout(time: 60, unit: 'MINUTES')
+        disableConcurrentBuilds() // ป้องกันการรันซ้อนกันระหว่างรอบ Push Code กับรอบ Daily
+    }
+
+    // ตั้งเวลาให้รันอัตโนมัติทุกวัน ตี 2 เวลาไทย (หากยังไม่ใช้สามารถใส่ // คอมเมนต์ปิดไว้ได้)
+    triggers {
+        cron('TZ=Asia/Bangkok\n0 2 * * *')
+    }
+
+    // ตัวเลือกสำหรับกด Build with Parameters เพื่อเลือกเทสเฉพาะจุด
+    parameters {
+        choice(
+            name: 'ENVIRONMENT',
+            choices: ['staging', 'dev', 'uat'],
+            description: 'เลือก Environment ที่ต้องการรันเทส'
+        )
+        string(
+            name: 'INCLUDE_TAGS',
+            defaultValue: '',
+            description: 'ระบุ Tag ที่ต้องการรัน เช่น smoke หรือ login (เว้นว่างไว้เพื่อรันทั้งหมด)'
+        )
+    }
+
+    stages {
+        stage('Checkout Code from GIT') {
+            steps {
+                checkout scm
+            }
+        }
+
+        stage('Install Dependencies') {
+            steps {
+                sh '''
+                    python3 -m venv venv
+                    . venv/bin/activate
+                    pip install --no-input --upgrade pip
+                    pip install --no-input -r requirements.txt
+                '''
+            }
+        }
+
+        stage('Run Test Automated') {
+            steps {
+                script {
+                    // สร้างเงื่อนไข Tag หากมีการระบุเข้ามา
+                    def tagOption = params.INCLUDE_TAGS?.trim() ? "-i ${params.INCLUDE_TAGS.trim()}" : ""
+
+                    // ใช้ --nostatusrc เพื่อให้ Pipeline วิ่งไปจนจบแม้จะมีเคส Fail
+                    sh """
+                        . venv/bin/activate
+                        mkdir -p results
+                        robot --nostatusrc \
+                              -d results \
+                              -v ENV:${params.ENVIRONMENT} \
+                              ${tagOption} \
+                              tests/
+                    """
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            // ย้ายมาไว้ใน post -> always เพื่อการันตีว่า Report จะถูกส่งขึ้น Jenkins เสมอ แม้ Step ก่อนหน้าจะ Error
+            robot(
+                outputPath: 'results',
+                outputFileName: 'output.xml',
+                reportFileName: 'report.html',
+                logFileName: 'log.html',
+                passThreshold: 100.0,
+                unstableThreshold: 80.0,
+                otherFiles: '**/*.png' // เก็บไฟล์ Screenshot กรณีเทสพัง
+            )
+        }
+        cleanup {
+            cleanWs() // ล้างไฟล์ขยะใน Workspace หลังจบงาน
+        }
+    }
+}
