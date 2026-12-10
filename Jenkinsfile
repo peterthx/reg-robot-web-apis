@@ -1,12 +1,16 @@
 pipeline {
-    // ใช้เครื่อง Host เป็นหลัก เพื่อให้ post -> allure() เรียกใช้ Java ของ Jenkins ได้
     agent any
 
     options {
         timestamps()
         timeout(time: 90, unit: 'MINUTES')
         disableConcurrentBuilds()
-        buildDiscarder(logRotator(numToKeepStr: '30', artifactNumToKeepStr: '15'))
+        buildDiscarder(logRotator(
+            daysToKeepStr: '7',
+            numToKeepStr: '15',
+            artifactDaysToKeepStr: '7',
+            artifactNumToKeepStr: '10'
+        ))
     }
 
     triggers {
@@ -21,7 +25,8 @@ pipeline {
         )
         string(
             name: 'INCLUDE_TAGS',
-            defaultValue: 'regression',
+            // [FIX 1] เปลี่ยนเป็นค่าว่างเพื่อรันทุกเทสเป็นค่าเริ่มต้น (ป้องกันได้ 0 เคสหากยังไม่ได้ติดแท็ก regression)
+            defaultValue: '',
             description: 'Tag ที่ต้องการรัน เช่น regression หรือ smoke (เว้นว่างเพื่อรันทั้งหมด)'
         )
         string(
@@ -64,7 +69,7 @@ pipeline {
                 docker {
                     image 'python:3.12-slim'
                     args '--shm-size=1g'
-                    reuseNode true // แชร์ Workspace เดียวกับ Host เพื่อให้ post เห็นโฟลเดอร์ results/
+                    reuseNode true
                 }
             }
             steps {
@@ -77,10 +82,10 @@ pipeline {
 
                     rm -rf "$RESULTS_DIR" && mkdir -p "$ALLURE_DIR"
 
-                    # ส่ง --listener allure_robotframework เพื่อสร้างไฟล์ผลลัพธ์สำหรับ Allure
+                    # [FIX 2] ใช้ Absolute Path (${WORKSPACE}/${ALLURE_DIR}) ให้ทั้ง robot และ pabot เขียนลงโฟลเดอร์เดียวกัน
                     COMMON_ARGS=(
                         -v "ENV:$ENVIRONMENT"
-                        --listener "allure_robotframework:$ALLURE_DIR"
+                        --listener "allure_robotframework:${WORKSPACE}/${ALLURE_DIR}"
                     )
                     [ -n "$INCLUDE_TAGS" ] && COMMON_ARGS+=(-i "$INCLUDE_TAGS")
                     [ -n "$EXCLUDE_TAGS" ] && COMMON_ARGS+=(-e "$EXCLUDE_TAGS")
@@ -120,12 +125,15 @@ pipeline {
                         fi
                     fi
 
-                    # สร้างไฟล์ environment.properties เพื่อโชว์ข้อมูล Env บนหน้า Dashboard ของ Allure
                     cat <<EOF > "$ALLURE_DIR/environment.properties"
 Environment=$ENVIRONMENT
 Include_Tags=$INCLUDE_TAGS
 Parallel=$RUN_PARALLEL
 EOF
+
+                    # แสดงรายการไฟล์ผลลัพธ์ใน Console Output เพื่อยืนยันว่ามีไฟล์ *-result.json เกิดขึ้นจริง
+                    echo ">>> Generated files in $ALLURE_DIR:"
+                    ls -la "$ALLURE_DIR" || true
 
                     exit 0
                 '''
@@ -136,7 +144,6 @@ EOF
     post {
         always {
             script {
-                // 1. Publish Robot Framework Report เดิม (เก็บไว้คู่กันได้)
                 if (sh(script: 'test -f "$RESULTS_DIR/output.xml"', returnStatus: true) == 0) {
                     robot(
                         outputPath: env.RESULTS_DIR,
@@ -149,8 +156,8 @@ EOF
                     )
                 }
 
-                // 2. Publish Allure Report (กราฟ Trend จะเริ่มขึ้นเมื่อรันครบ 2 รอบขึ้นไป)
-                if (sh(script: 'test -d "$ALLURE_DIR" && [ "$(ls -A "$ALLURE_DIR")" ]', returnStatus: true) == 0) {
+                // [FIX 3] ตรวจสอบว่ามีไฟล์ *-result.json อยู่จริงก่อนสั่งสร้าง Allure Report
+                if (sh(script: 'ls "$ALLURE_DIR"/*-result.json 1>/dev/null 2>&1', returnStatus: true) == 0) {
                     allure([
                         commandline: 'allure',
                         includeProperties: false,
@@ -160,7 +167,7 @@ EOF
                         results: [[path: env.ALLURE_DIR]]
                     ])
                 } else {
-                    echo "WARNING: ไม่พบไฟล์ผลลัพธ์ใน ${env.ALLURE_DIR} ข้ามขั้นตอนการสร้าง Allure Report"
+                    echo "WARNING: ไม่พบไฟล์ *-result.json ใน ${env.ALLURE_DIR} ข้ามขั้นตอนการสร้าง Allure Report"
                 }
             }
         }
