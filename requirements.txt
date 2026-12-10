@@ -3,3 +3,4 @@ robotframework-browser==19.9.0
 robotframework-seleniumlibrary==6.8.0
 robotframework-requests
 robotframework-pabot
+allure-robotframework

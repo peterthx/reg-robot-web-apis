@@ -1,12 +1,6 @@
 pipeline {
-    agent {
-        docker {
-            image 'python:3.12-slim'
-            // เอา -u root:root ออกเพื่อไม่ให้ cleanWs() ติด Permission Denied
-            // ลด shm-size เหลือ 1g เพื่อความปลอดภัยสำหรับ VPS ที่ RAM ไม่สูง
-            args '--shm-size=1g'
-        }
-    }
+    // ใช้เครื่อง Host เป็นหลัก เพื่อให้ post -> allure() เรียกใช้ Java ของ Jenkins ได้
+    agent any
 
     options {
         timestamps()
@@ -48,7 +42,7 @@ pipeline {
         string(
             name: 'PROCESSES',
             defaultValue: '2',
-            description: 'จำนวน Process เมื่อเปิดใช้งาน Parallel (แนะนำ 2-4 ตามจำนวน CPU ของ VPS)'
+            description: 'จำนวน Process เมื่อเปิดใช้งาน Parallel'
         )
         booleanParam(
             name: 'RERUN_FAILED',
@@ -60,13 +54,19 @@ pipeline {
     environment {
         VENV_DIR    = 'venv'
         RESULTS_DIR = 'results'
-        HOME        = "${WORKSPACE}" // ป้องกัน pip cache เขียนไฟล์ไม่ได้เมื่อไม่รันเป็น root
+        ALLURE_DIR  = 'results/allure-results'
+        HOME        = "${WORKSPACE}"
     }
 
     stages {
-        // ลบ stage('Checkout Code') ออก เพราะ Declarative Pipeline ทำ Checkout บน Host ให้แล้วก่อนเข้า Docker
-
-        stage('Setup Environment & Dependencies') {
+        stage('Setup & Run Regression Tests') {
+            agent {
+                docker {
+                    image 'python:3.12-slim'
+                    args '--shm-size=1g'
+                    reuseNode true // แชร์ Workspace เดียวกับ Host เพื่อให้ post เห็นโฟลเดอร์ results/
+                }
+            }
             steps {
                 sh '''#!/bin/bash
                     set -e
@@ -74,18 +74,14 @@ pipeline {
                     source "$VENV_DIR/bin/activate"
                     pip install --no-input --upgrade pip
                     pip install --no-input -r requirements.txt
-                '''
-            }
-        }
 
-        stage('Run Regression Tests') {
-            steps {
-                sh '''#!/bin/bash
-                    set -u
-                    source "$VENV_DIR/bin/activate"
-                    rm -rf "$RESULTS_DIR" && mkdir -p "$RESULTS_DIR"
+                    rm -rf "$RESULTS_DIR" && mkdir -p "$ALLURE_DIR"
 
-                    COMMON_ARGS=(-v "ENV:$ENVIRONMENT")
+                    # ส่ง --listener allure_robotframework เพื่อสร้างไฟล์ผลลัพธ์สำหรับ Allure
+                    COMMON_ARGS=(
+                        -v "ENV:$ENVIRONMENT"
+                        --listener "allure_robotframework:$ALLURE_DIR"
+                    )
                     [ -n "$INCLUDE_TAGS" ] && COMMON_ARGS+=(-i "$INCLUDE_TAGS")
                     [ -n "$EXCLUDE_TAGS" ] && COMMON_ARGS+=(-e "$EXCLUDE_TAGS")
 
@@ -124,6 +120,13 @@ pipeline {
                         fi
                     fi
 
+                    # สร้างไฟล์ environment.properties เพื่อโชว์ข้อมูล Env บนหน้า Dashboard ของ Allure
+                    cat <<EOF > "$ALLURE_DIR/environment.properties"
+Environment=$ENVIRONMENT
+Include_Tags=$INCLUDE_TAGS
+Parallel=$RUN_PARALLEL
+EOF
+
                     exit 0
                 '''
             }
@@ -133,6 +136,7 @@ pipeline {
     post {
         always {
             script {
+                // 1. Publish Robot Framework Report เดิม (เก็บไว้คู่กันได้)
                 if (sh(script: 'test -f "$RESULTS_DIR/output.xml"', returnStatus: true) == 0) {
                     robot(
                         outputPath: env.RESULTS_DIR,
@@ -143,8 +147,20 @@ pipeline {
                         unstableThreshold: 80.0,
                         otherFiles: '**/*.png'
                     )
+                }
+
+                // 2. Publish Allure Report (กราฟ Trend จะเริ่มขึ้นเมื่อรันครบ 2 รอบขึ้นไป)
+                if (sh(script: 'test -d "$ALLURE_DIR" && [ "$(ls -A "$ALLURE_DIR")" ]', returnStatus: true) == 0) {
+                    allure([
+                        commandline: 'allure',
+                        includeProperties: false,
+                        jdk: '',
+                        properties: [],
+                        reportBuildPolicy: 'ALWAYS',
+                        results: [[path: env.ALLURE_DIR]]
+                    ])
                 } else {
-                    echo "WARNING: ไม่พบไฟล์ ${env.RESULTS_DIR}/output.xml ข้ามขั้นตอนการ Publish Report"
+                    echo "WARNING: ไม่พบไฟล์ผลลัพธ์ใน ${env.ALLURE_DIR} ข้ามขั้นตอนการสร้าง Allure Report"
                 }
             }
         }
