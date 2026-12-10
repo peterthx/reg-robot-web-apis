@@ -1,21 +1,20 @@
 pipeline {
     agent {
         docker {
-            // เลือกใช้ตามประเภทเทส (ตัวอย่างนี้สำหรับ API หรือเพิ่ม Chrome ภายหลัง)
             image 'python:3.12-slim'
-            // สำคัญ: ใช้ --shm-size=2g หากมีการรัน Browser ใน Container เพื่อป้องกันแท็บแครช
-            args '-u root:root --shm-size=2g'
+            // เอา -u root:root ออกเพื่อไม่ให้ cleanWs() ติด Permission Denied
+            // ลด shm-size เหลือ 1g เพื่อความปลอดภัยสำหรับ VPS ที่ RAM ไม่สูง
+            args '--shm-size=1g'
         }
     }
 
     options {
         timestamps()
-        timeout(time: 90, unit: 'MINUTES') // เผื่อเวลาให้ Regression Suite ที่มักใช้เวลานานกว่าปกติ
+        timeout(time: 90, unit: 'MINUTES')
         disableConcurrentBuilds()
-        buildDiscarder(logRotator(numToKeepStr: '30', artifactNumToKeepStr: '15')) // จำกัดจำนวนประวัติ Build ป้องกัน Disk เต็ม
+        buildDiscarder(logRotator(numToKeepStr: '30', artifactNumToKeepStr: '15'))
     }
 
-    // รัน Regression อัตโนมัติทุกวัน ตี 2 เวลาไทย
     triggers {
         cron('TZ=Asia/Bangkok\n0 2 * * *')
     }
@@ -44,38 +43,35 @@ pipeline {
         booleanParam(
             name: 'RUN_PARALLEL',
             defaultValue: true,
-            description: 'รันแบบขนานด้วย Pabot (ต้องติดตั้ง robotframework-pabot ใน requirements.txt)'
+            description: 'รันแบบขนานด้วย Pabot'
         )
         string(
             name: 'PROCESSES',
-            defaultValue: '4',
-            description: 'จำนวน Process เมื่อเปิดใช้งาน Parallel'
+            defaultValue: '2',
+            description: 'จำนวน Process เมื่อเปิดใช้งาน Parallel (แนะนำ 2-4 ตามจำนวน CPU ของ VPS)'
         )
         booleanParam(
             name: 'RERUN_FAILED',
             defaultValue: true,
-            description: 'รันซ้ำอัตโนมัติ 1 รอบเฉพาะเคสที่ Fail เพื่อลดปัญหา Flaky Test'
+            description: 'รันซ้ำอัตโนมัติ 1 รอบเฉพาะเคสที่ Fail'
         )
     }
 
     environment {
         VENV_DIR    = 'venv'
         RESULTS_DIR = 'results'
+        HOME        = "${WORKSPACE}" // ป้องกัน pip cache เขียนไฟล์ไม่ได้เมื่อไม่รันเป็น root
     }
 
     stages {
-        stage('Checkout Code') {
-            steps {
-                checkout scm
-            }
-        }
+        // ลบ stage('Checkout Code') ออก เพราะ Declarative Pipeline ทำ Checkout บน Host ให้แล้วก่อนเข้า Docker
 
         stage('Setup Environment & Dependencies') {
             steps {
-                sh '''
+                sh '''#!/bin/bash
                     set -e
                     python3 -m venv "$VENV_DIR"
-                    . "$VENV_DIR/bin/activate"
+                    source "$VENV_DIR/bin/activate"
                     pip install --no-input --upgrade pip
                     pip install --no-input -r requirements.txt
                 '''
@@ -84,18 +80,15 @@ pipeline {
 
         stage('Run Regression Tests') {
             steps {
-                // ใช้ Single Quotes (''') และอ่านค่าผ่าน Env Var เพื่อความปลอดภัยและไม่ติดปัญหาเรื่องเว้นวรรคใน Tag
-                sh '''
+                sh '''#!/bin/bash
                     set -u
-                    . "$VENV_DIR/bin/activate"
+                    source "$VENV_DIR/bin/activate"
                     rm -rf "$RESULTS_DIR" && mkdir -p "$RESULTS_DIR"
 
-                    # ประกอบ Argument แบบ Array เพื่อรองรับ Tag ที่มีเว้นวรรคหรือสัญลักษณ์พิเศษ
                     COMMON_ARGS=(-v "ENV:$ENVIRONMENT")
                     [ -n "$INCLUDE_TAGS" ] && COMMON_ARGS+=(-i "$INCLUDE_TAGS")
                     [ -n "$EXCLUDE_TAGS" ] && COMMON_ARGS+=(-e "$EXCLUDE_TAGS")
 
-                    # ปิด exit-on-error ชั่วคราวเพื่อดัก Exit Code (1-250 คือมีเคส Fail)
                     set +e
                     if [ "$RUN_PARALLEL" = "true" ] && command -v pabot >/dev/null 2>&1; then
                         echo ">>> Running Regression in PARALLEL ($PROCESSES processes)..."
@@ -112,7 +105,6 @@ pipeline {
                         RUN_EXIT=$?
                     fi
 
-                    # รันซ้ำเฉพาะเคสที่ Fail (Exit Code 1-250) แล้วรวม Report ด้วย rebot --merge
                     if [ "$RERUN_FAILED" = "true" ] && [ "$RUN_EXIT" -ge 1 ] && [ "$RUN_EXIT" -le 250 ] && [ -f "$RESULTS_DIR/output.xml" ]; then
                         echo ">>> Detected $RUN_EXIT failed test(s). Re-running failed cases..."
                         robot --rerunfailed "$RESULTS_DIR/output.xml" \
@@ -132,7 +124,6 @@ pipeline {
                         fi
                     fi
 
-                    # ปล่อยผ่านไปให้ Robot Publisher ใน post ประเมิน Pass/Unstable Threshold
                     exit 0
                 '''
             }
@@ -142,7 +133,6 @@ pipeline {
     post {
         always {
             script {
-                // เช็กก่อนว่ามี output.xml จริง ป้องกัน Error ซ้ำซ้อนหากพังตั้งแต่ Stage ติดตั้ง Dependencies
                 if (sh(script: 'test -f "$RESULTS_DIR/output.xml"', returnStatus: true) == 0) {
                     robot(
                         outputPath: env.RESULTS_DIR,
@@ -160,11 +150,9 @@ pipeline {
         }
         failure {
             echo "Regression Build FAILED: ${env.BUILD_URL}"
-            // เพิ่มคำสั่งแจ้งเตือน Slack / MS Teams / Email ที่นี่
         }
         unstable {
-            echo "Regression Build UNSTABLE (มีเคสที่ Fail): ${env.BUILD_URL}"
-            // เพิ่มคำสั่งแจ้งเตือน Slack / MS Teams / Email ที่นี่
+            echo "Regression Build UNSTABLE: ${env.BUILD_URL}"
         }
         cleanup {
             cleanWs()
