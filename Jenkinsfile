@@ -2,6 +2,7 @@ pipeline {
     agent any
 
     options {
+        skipDefaultCheckout(true)
         timestamps()
         timeout(time: 30, unit: 'MINUTES')
         disableConcurrentBuilds()
@@ -40,6 +41,7 @@ pipeline {
         VENV_DIR          = '.venv'
         RESULTS_DIR       = 'results'
         ALLURE_RESULTS_DIR = 'results/allure-results'
+        ALLURE_CLI_VERSION = '3.33.0'
         HOME              = "${WORKSPACE}"
         PYTHONUNBUFFERED  = '1'
     }
@@ -176,11 +178,33 @@ EOF_PROPERTIES
 
                 if (hasAllureResults == 0) {
                     try {
-                        allure(
-                            allureVersion: '3',
-                            includeProperties: false,
-                            results: [[path: env.ALLURE_RESULTS_DIR]]
-                        )
+                        sh '''#!/bin/bash
+                            set -Eeuo pipefail
+
+                            command -v node >/dev/null 2>&1 || {
+                                echo 'ERROR: Node.js is required to generate an Allure 3 report.'
+                                exit 1
+                            }
+                            command -v npm >/dev/null 2>&1 || {
+                                echo 'ERROR: npm is required to install the Allure 3 CLI.'
+                                exit 1
+                            }
+
+                            ALLURE_BIN="$WORKSPACE/.allure-cli/node_modules/.bin/allure"
+                            if [ ! -x "$ALLURE_BIN" ]; then
+                                npm install --prefix "$WORKSPACE/.allure-cli" \
+                                    --no-audit --no-fund --silent "allure@$ALLURE_CLI_VERSION"
+                            fi
+                            "$ALLURE_BIN" --version
+                        '''
+
+                        withEnv(["PATH+ALLURE=${env.WORKSPACE}/.allure-cli/node_modules/.bin"]) {
+                            allure(
+                                allureVersion: '3',
+                                includeProperties: false,
+                                results: [[path: env.ALLURE_RESULTS_DIR]]
+                            )
+                        }
                     } catch (Exception e) {
                         echo "Allure report generation failed: ${e.message}"
                         currentBuild.result = 'FAILURE'
