@@ -71,7 +71,7 @@ pipeline {
                     echo 'Installing Chromium, ChromeDriver, and Xvfb...'
                     apt-get update -qq
                     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-                        ca-certificates chromium chromium-driver xvfb fonts-liberation
+                        ca-certificates chromium chromium-driver xvfb xauth fonts-liberation
 
                     echo 'Preparing Python virtual environment...'
                     python3 -m venv "$VENV_DIR"
@@ -156,9 +156,16 @@ EOF_PROPERTIES
                     if (robotExitCode > 250) {
                         echo "Robot Framework could not complete normally (exit code ${robotExitCode})."
                         currentBuild.result = 'FAILURE'
-                    } else if (robotExitCode > 0 && currentBuild.currentResult == 'SUCCESS') {
-                        echo "Robot Framework reported ${robotExitCode} failed test(s); marking this build unstable."
-                        currentBuild.result = 'UNSTABLE'
+                    } else if (robotExitCode > 0) {
+                        if (fileExists("${env.RESULTS_DIR}/output.xml")) {
+                            echo "Robot Framework reported ${robotExitCode} failed test(s); marking this build unstable."
+                            if (currentBuild.currentResult == 'SUCCESS') {
+                                currentBuild.result = 'UNSTABLE'
+                            }
+                        } else {
+                            echo "Test runner exited with code ${robotExitCode} before Robot Framework produced output.xml."
+                            currentBuild.result = 'FAILURE'
+                        }
                     }
                 }
 
