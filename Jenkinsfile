@@ -70,15 +70,16 @@ pipeline {
                 sh '''#!/bin/bash
                     set -e
 
-                    # เก็บสิทธิ์เจ้าของ Workspace เดิมบน Host เพื่อคืนสิทธิ์ไฟล์ตอนจบงาน
                     HOST_UID=$(stat -c '%u' .)
                     HOST_GID=$(stat -c '%g' .)
                     trap 'chown -R "$HOST_UID:$HOST_GID" "$RESULTS_DIR" "$VENV_DIR" 2>/dev/null || true' EXIT
 
-                    # ติดตั้ง Chromium, ChromeDriver และ Xvfb สำหรับรันเคส UI (test_login.robot)
+                    echo ">>> Workspace files:"
+                    ls -la
+
+                    # ติดตั้ง Chromium และ Xvfb แบบไม่ให้ขัดขวางการทำงานหลักหากติดตั้งไม่ได้
                     if command -v apt-get >/dev/null 2>&1; then
-                        apt-get update -qq
-                        apt-get install -y -qq --no-install-recommends chromium chromium-driver xvfb >/dev/null
+                        (apt-get update -qq && apt-get install -y -qq --no-install-recommends chromium chromium-driver xvfb >/dev/null) || echo "WARNING: ติดตั้ง Chromium/Xvfb ไม่สำเร็จ จะรันเฉพาะส่วนที่ไม่ใช้ Browser"
                     fi
 
                     python3 -m venv "$VENV_DIR"
@@ -87,12 +88,11 @@ pipeline {
                     [ -f requirements.txt ] && pip install --no-input -r requirements.txt
                     pip install --no-input robotframework allure-robotframework robotframework-pabot
 
-                    # กรณีโปรเจกต์ใช้ robotframework-browser ให้เตรียม Playwright Chromium เพิ่มเติม
-                    if python3 -c "import Browser" 2>/dev/null; then
-                        rfbrowser init chromium || true
-                    fi
+                    echo ">>> Installed Robot & Allure versions:"
+                    robot --version || true
+                    pip show allure-robotframework | grep -E "Name:|Version:" || true
 
-                    # ตรวจสอบตำแหน่งโฟลเดอร์ .robot อัตโนมัติหากไม่พบตาม TEST_PATH
+                    # ตรวจสอบตำแหน่งโฟลเดอร์ .robot อัตโนมัติ
                     TARGET_PATH="$TEST_PATH"
                     if [ ! -e "$TARGET_PATH" ]; then
                         FIRST_ROBOT_FILE=$(find . -maxdepth 3 -name "*.robot" -not -path "./$VENV_DIR/*" -not -path "./$RESULTS_DIR/*" | head -n 1)
@@ -110,8 +110,8 @@ pipeline {
                     rm -rf "$ABS_RESULTS_DIR" && mkdir -p "$ABS_ALLURE_DIR"
 
                     run_robot_suite() {
-                        local use_include="$1"
-                        # ส่ง Absolute Path ให้ allure_robotframework เพื่อป้องกันไฟล์หล่นหายตอนรัน Pabot
+                        local mode="$1"
+                        local use_include="$2"
                         local args=(
                             -v "ENV:$ENVIRONMENT"
                             --listener "allure_robotframework:$ABS_ALLURE_DIR"
@@ -124,7 +124,7 @@ pipeline {
                             runner_prefix=(xvfb-run -a --server-args="-screen 0 1920x1080x24")
                         fi
 
-                        if [ "$RUN_PARALLEL" = "true" ] && command -v pabot >/dev/null 2>&1; then
+                        if [ "$mode" = "parallel" ] && command -v pabot >/dev/null 2>&1; then
                             echo ">>> Running tests in PARALLEL ($PROCESSES processes) on $TARGET_PATH..."
                             "${runner_prefix[@]}" pabot --processes "$PROCESSES" -d "$ABS_RESULTS_DIR" "${args[@]}" "$TARGET_PATH"
                         else
@@ -133,30 +133,37 @@ pipeline {
                         fi
                     }
 
+                    ACTIVE_INCLUDE_TAGS="$INCLUDE_TAGS"
+                    RUN_MODE="sequential"
+                    [ "$RUN_PARALLEL" = "true" ] && RUN_MODE="parallel"
+
                     set +e
-                    run_robot_suite "$INCLUDE_TAGS"
+                    run_robot_suite "$RUN_MODE" "$ACTIVE_INCLUDE_TAGS"
                     RUN_EXIT=$?
                     set -e
 
-                    # หาก Jenkins ยังจำค่า Tag เดิมที่ไม่มีในโค้ดไว้ (Exit 252) ให้สลับมารันทุกเคสทันที
-                    if [ "$RUN_EXIT" -eq 252 ] && [ -n "$INCLUDE_TAGS" ]; then
-                        echo ">>> No tests matched tag '$INCLUDE_TAGS'. Retrying all tests..."
+                    # หากติด Tag ค้างที่ไม่มีในโค้ด (Exit 252) ให้สลับมารันทุกเคสทันที
+                    if [ "$RUN_EXIT" -eq 252 ] && [ -n "$ACTIVE_INCLUDE_TAGS" ]; then
+                        echo ">>> No tests matched tag '$ACTIVE_INCLUDE_TAGS'. Retrying all tests..."
                         rm -rf "$ABS_RESULTS_DIR" && mkdir -p "$ABS_ALLURE_DIR"
                         ACTIVE_INCLUDE_TAGS=""
                         set +e
-                        run_robot_suite ""
+                        run_robot_suite "$RUN_MODE" ""
                         RUN_EXIT=$?
                         set -e
-                    else
-                        ACTIVE_INCLUDE_TAGS="$INCLUDE_TAGS"
+                    fi
+
+                    # หาก Pabot พัง (Exit >= 251) ให้สลับมารันด้วย robot ปกติเป็นตัวสำรอง
+                    if [ "$RUN_EXIT" -ge 251 ] && [ "$RUN_MODE" = "parallel" ]; then
+                        echo ">>> Pabot failed (Exit $RUN_EXIT). Falling back to standard robot..."
+                        rm -rf "$ABS_RESULTS_DIR" && mkdir -p "$ABS_ALLURE_DIR"
+                        set +e
+                        run_robot_suite "sequential" "$ACTIVE_INCLUDE_TAGS"
+                        RUN_EXIT=$?
+                        set -e
                     fi
 
                     echo ">>> Final Robot/Pabot Exit Code: $RUN_EXIT"
-
-                    if [ "$RUN_EXIT" -ge 251 ]; then
-                        echo "ERROR: Robot Framework aborted without running tests (Exit Code: $RUN_EXIT)"
-                        exit "$RUN_EXIT"
-                    fi
 
                     # รันซ้ำเฉพาะเคสที่ Fail (Exit code 1 - 250)
                     if [ "$RERUN_FAILED" = "true" ] && [ "$RUN_EXIT" -ge 1 ] && [ "$RUN_EXIT" -le 250 ] && [ -f "$ABS_RESULTS_DIR/output.xml" ]; then
@@ -177,7 +184,6 @@ pipeline {
                         set -e
 
                         if [ -f "$ABS_RESULTS_DIR/rerun.xml" ]; then
-                            echo ">>> Merging original and rerun results..."
                             rebot --merge \
                                   -d "$ABS_RESULTS_DIR" \
                                   --output output.xml \
@@ -187,17 +193,18 @@ pipeline {
                         fi
                     fi
 
-                    RESULT_COUNT=$(find "$ABS_ALLURE_DIR" -maxdepth 1 -name "*-result.json" | wc -l)
+                    RESULT_COUNT=$(find "$ABS_ALLURE_DIR" -maxdepth 1 -name "*-result.json" 2>/dev/null | wc -l)
                     echo ">>> Generated Allure test result files: $RESULT_COUNT"
 
-                    # สร้าง environment.properties เฉพาะเมื่อมีไฟล์ *-result.json เกิดขึ้นจริง
-                    if [ "$RESULT_COUNT" -gt 0 ]; then
-                        cat <<EOF > "$ABS_ALLURE_DIR/environment.properties"
+                    cat <<EOF > "$ABS_ALLURE_DIR/environment.properties"
 Environment=$ENVIRONMENT
 Include_Tags=${ACTIVE_INCLUDE_TAGS:-ALL}
 Exclude_Tags=${EXCLUDE_TAGS:-NONE}
 Parallel=$RUN_PARALLEL
 EOF
+
+                    if [ "$RUN_EXIT" -ge 251 ]; then
+                        exit "$RUN_EXIT"
                     fi
                 '''
             }
@@ -207,7 +214,7 @@ EOF
     post {
         always {
             script {
-                // 1. Publish Robot Framework Report (ครอบ try-catch เพื่อไม่ให้ขัดขวาง Allure)
+                // 1. Publish Robot Framework Report (หากติดตั้ง Plugin ไว้)
                 if (sh(script: 'test -f "$RESULTS_DIR/output.xml"', returnStatus: true) == 0) {
                     try {
                         robot(
@@ -224,19 +231,16 @@ EOF
                     }
                 }
 
-                // 2. Publish Allure Report เฉพาะเมื่อมีไฟล์ *-result.json จริง
-                if (sh(script: 'ls "$ALLURE_DIR"/*-result.json 1>/dev/null 2>&1', returnStatus: true) == 0) {
-                    allure([
-                        commandline: 'allure',
-                        includeProperties: false,
-                        jdk: '',
-                        properties: [],
-                        reportBuildPolicy: 'ALWAYS',
-                        results: [[path: env.ALLURE_DIR]]
-                    ])
-                } else {
-                    echo "WARNING: ไม่พบไฟล์ผลลัพธ์ *-result.json ใน ${env.ALLURE_DIR} ข้ามการสร้าง Allure Report"
-                }
+                // 2. สร้างโฟลเดอร์รองรับไว้เสมอและสั่ง Publish Allure Report ทุกครั้งหลังรันจบ
+                sh 'mkdir -p "$ALLURE_DIR"'
+                allure([
+                    commandline: 'allure',
+                    includeProperties: false,
+                    jdk: '',
+                    properties: [],
+                    reportBuildPolicy: 'ALWAYS',
+                    results: [[path: env.ALLURE_DIR]]
+                ])
             }
         }
         failure {
